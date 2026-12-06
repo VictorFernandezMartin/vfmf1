@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>F1 Telemetría en directo</title>
+<style>
+  :root{--bg:#0f1115;--panel:#181b22;--line:#2a2f3a;--txt:#e8eaed;--mut:#8b93a1;--purple:#c77dff;--green:#3ddc84;--red:#ff4d4d;--yellow:#ffd84d}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.4 system-ui,Segoe UI,Roboto,sans-serif}
+  header{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+  h1{font-size:18px;margin:0 12px 0 0}
+  h1 span{color:var(--red)}
+  select,button,label{font:inherit;color:var(--txt)}
+  select,button{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+  button{cursor:pointer} button:hover{border-color:var(--mut)}
+  .badge{padding:3px 9px;border-radius:99px;font-size:12px;font-weight:700;background:#333}
+  .badge.live{background:var(--red);animation:pulse 1.4s infinite}
+  @keyframes pulse{50%{opacity:.55}}
+  #info{padding:8px 18px;color:var(--mut);display:flex;flex-wrap:wrap;gap:18px;border-bottom:1px solid var(--line)}
+  #rc{padding:8px 18px;background:#24200f;color:var(--yellow);display:none;border-bottom:1px solid var(--line)}
+  #status{padding:6px 18px;color:var(--mut);font-size:12px}
+  #err{padding:8px 18px;color:var(--red);display:none}
+  .wrap{overflow:auto;padding:0 8px 40px}
+  table{border-collapse:collapse;width:100%;min-width:1200px;font-variant-numeric:tabular-nums}
+  th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+  th{position:sticky;top:0;background:var(--panel);color:var(--mut);font-weight:600;cursor:pointer;user-select:none;z-index:1}
+  th:hover{color:var(--txt)}
+  td.l,th.l{text-align:left}
+  tr:hover td{background:#1c2029}
+  .team{display:inline-block;width:4px;height:16px;border-radius:2px;vertical-align:middle;margin-right:8px}
+  .p{color:var(--purple);font-weight:700}
+  .g{color:var(--green);font-weight:600}
+  .mut{color:var(--mut)}
+  .tyre{display:inline-block;min-width:22px;text-align:center;border-radius:50%;border:2px solid;font-weight:700;font-size:11px;padding:1px 0;margin-right:4px}
+  .drs{color:var(--green);font-weight:700}
+  .legend{padding:8px 18px;color:var(--mut);font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1><span>F1</span> Telemetría en directo</h1>
+  <label>Año <select id="year"></select></label>
+  <label>Sesión <select id="session"></select></label>
+  <button id="latest">Última sesión</button>
+  <label>Refresco <select id="every">
+    <option value="15">15 s</option><option value="20" selected>20 s</option><option value="30">30 s</option><option value="60">60 s</option>
+  </select></label>
+  <label><input type="checkbox" id="cardata"> Telemetría del coche (vel/marcha/RPM/DRS)</label>
+  <button id="refresh">Actualizar ahora</button>
+  <span id="live" class="badge">—</span>
+</header>
+<div id="info"></div>
+<div id="rc"></div>
+<div id="err"></div>
+<div id="status"></div>
+<div class="wrap">
+<table id="tbl"><thead></thead><tbody></tbody></table>
+</div>
+<div class="legend"><span class="p">Morado</span> = mejor de toda la sesión · <span class="g">Verde</span> = mejor personal del piloto · Haz clic en una cabecera para ordenar. Datos: OpenF1 (api.openf1.org).</div>
+
+<script>
+const API = 'https://api.openf1.org/v1/';
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+// ---- Cola de peticiones: la API gratuita limita a ~3 req/s y 30 req/min ----
+let queue = Promise.resolve();
+function api(path) {
+  const job = queue.then(async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const r = await fetch(API + path);
+      if (r.status === 429) { await sleep(2500 * (attempt + 1)); continue; }
+      if (r.status === 404) return [];           // OpenF1 devuelve 404 cuando no hay datos
+      if (!r.ok) throw new Error('HTTP ' + r.status + ' en ' + path.split('?')[0]);
+      const j = await r.json();
+      await sleep(380);
+      return Array.isArray(j) ? j : [];
+    }
+    throw new Error('Límite de peticiones (429). Sube el intervalo de refresco.');
+  });
+  queue = job.catch(() => {});
+  return job;
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---- Formato ----
+const fmtLap = s => {
+  if (s == null) return '—';
+  const m = Math.floor(s / 60), r = (s - m * 60).toFixed(3).padStart(6, '0');
+  return m ? `${m}:${r}` : r.replace(/^0/, '');
+};
+const fmtSec = s => s == null ? '—' : s.toFixed(3);
+const fmtGap = g => g == null ? '—' : (typeof g === 'number' ? '+' + g.toFixed(3) : esc(g));
+const TYRE = {SOFT:'#ff3b3b',MEDIUM:'#ffd84d',HARD:'#f1f1f1',INTERMEDIATE:'#3ddc84',WET:'#4da6ff'};
+
+// ---- Estado ----
+let session = null, drivers = {}, timer = null, rows = [], sortKey = 'pos', sortDir = 1, busy = false;
+
+// ---- Columnas ----
+const COLS = [
+  {k:'pos', t:'Pos', v:r=>r.pos ?? 99, h:r=>r.pos ?? '—'},
+  {k:'num', t:'#', v:r=>r.num, h:r=>r.num},
+  {k:'name', t:'Piloto', cls:'l', v:r=>r.name, h:r=>`<span class="team" style="background:#${esc(r.color)}"></span>${esc(r.acronym)} <span class="mut">${esc(r.name)}</span>`},
+  {k:'team', t:'Equipo', cls:'l', v:r=>r.team, h:r=>esc(r.team)},
+  {k:'gap', t:'Gap líder', v:r=>num(r.gap), h:r=>fmtGap(r.gap)},
+  {k:'int', t:'Intervalo', v:r=>num(r.interval), h:r=>fmtGap(r.interval)},
+  {k:'lap', t:'Vuelta', v:r=>r.lapNo ?? 0, h:r=>r.lapNo ?? '—'},
+  {k:'last', t:'Última vuelta', v:r=>r.last?.lap_duration ?? 9e9, h:r=>cell(r.last?.lap_duration, fmtLap, r, 'lap_duration')},
+  {k:'s1', t:'S1', v:r=>r.last?.duration_sector_1 ?? 9e9, h:r=>cell(r.last?.duration_sector_1, fmtSec, r, 'duration_sector_1')},
+  {k:'s2', t:'S2', v:r=>r.last?.duration_sector_2 ?? 9e9, h:r=>cell(r.last?.duration_sector_2, fmtSec, r, 'duration_sector_2')},
+  {k:'s3', t:'S3', v:r=>r.last?.duration_sector_3 ?? 9e9, h:r=>cell(r.last?.duration_sector_3, fmtSec, r, 'duration_sector_3')},
+  {k:'best', t:'Mejor vuelta', v:r=>r.best.lap_duration ?? 9e9, h:r=>cell(r.best.lap_duration, fmtLap, r, 'lap_duration', true)},
+  {k:'b1', t:'Mejor S1', v:r=>r.best.duration_sector_1 ?? 9e9, h:r=>cell(r.best.duration_sector_1, fmtSec, r, 'duration_sector_1', true)},
+  {k:'b2', t:'Mejor S2', v:r=>r.best.duration_sector_2 ?? 9e9, h:r=>cell(r.best.duration_sector_2, fmtSec, r, 'duration_sector_2', true)},
+  {k:'b3', t:'Mejor S3', v:r=>r.best.duration_sector_3 ?? 9e9, h:r=>cell(r.best.duration_sector_3, fmtSec, r, 'duration_sector_3', true)},
+  {k:'i1', t:'Vel. I1', v:r=>-(r.last?.i1_speed ?? 0), h:r=>r.last?.i1_speed != null ? r.last.i1_speed + ' km/h' : '—'},
+  {k:'i2', t:'Vel. I2', v:r=>-(r.last?.i2_speed ?? 0), h:r=>r.last?.i2_speed != null ? r.last.i2_speed + ' km/h' : '—'},
+  {k:'st', t:'Vel. meta', v:r=>-(r.last?.st_speed ?? 0), h:r=>r.last?.st_speed != null ? r.last.st_speed + ' km/h' : '—'},
+  {k:'top', t:'Vel. máx.', v:r=>-r.topSpeed, h:r=>r.topSpeed ? r.topSpeed + ' km/h' : '—'},
+  {k:'tyre', t:'Neumático', cls:'l', v:r=>r.tyre?.compound ?? '', h:r=>tyreHtml(r)},
+  {k:'pits', t:'Paradas', v:r=>r.pits, h:r=>r.pits},
+  {k:'pitt', t:'Últ. pit (s)', v:r=>r.pitLast ?? 9e9, h:r=>r.pitLast != null ? r.pitLast.toFixed(1) : '—'},
+  {k:'laps', t:'Vueltas completadas', v:r=>-r.done, h:r=>r.done},
+  {k:'spd', t:'Velocidad', v:r=>-(r.car?.speed ?? 0), h:r=>r.car ? r.car.speed + ' km/h' : '—', car:1},
+  {k:'gear', t:'Marcha', v:r=>-(r.car?.n_gear ?? 0), h:r=>r.car ? r.car.n_gear : '—', car:1},
+  {k:'rpm', t:'RPM', v:r=>-(r.car?.rpm ?? 0), h:r=>r.car ? r.car.rpm : '—', car:1},
+  {k:'thr', t:'Acelerador', v:r=>-(r.car?.throttle ?? 0), h:r=>r.car ? r.car.throttle + '%' : '—', car:1},
+  {k:'brk', t:'Freno', v:r=>-(r.car?.brake ?? 0), h:r=>r.car ? (r.car.brake ? 'SÍ' : '—') : '—', car:1},
+  {k:'drs', t:'DRS', v:r=>-(r.car?.drs ?? 0), h:r=>r.car ? ([10,12,14].includes(r.car.drs) ? '<span class="drs">ABIERTO</span>' : 'cerrado') : '—', car:1},
+];
+const num = x => typeof x === 'number' ? x : (x == null ? 9e9 : 9e8);   // "+1 LAP" etc. al final
+
+function tyreHtml(r) {
+  const t = r.tyre; if (!t) return '—';
+  const c = TYRE[t.compound] || '#888';
+  return `<span class="tyre" style="border-color:${c};color:${c}">${esc((t.compound || '?')[0])}</span>${r.tyreAge != null ? r.tyreAge + ' v' : ''}`;
+}
+let overall = {};   // mejores absolutos de la sesión
+function cell(val, fmt, r, field, isBest) {
+  if (val == null) return '<span class="mut">—</span>';
+  let cls = '';
+  if (overall[field] != null && val === overall[field]) cls = 'p';
+  else if (r.best[field] != null && val === r.best[field]) cls = 'g';
+  return `<span class="${cls}">${fmt(val)}</span>`;
+}
+
+// ---- Carga de datos ----
+const latestBy = (arr, key) => { const m = {}; for (const x of arr) { const d = x.driver_number; if (!m[d] || x[key] > m[d][key]) m[d] = x; } return m; };
+const groupBy = (arr) => { const m = {}; for (const x of arr) (m[x.driver_number] ||= []).push(x); return m; };
+
+async function loadSession(sk) {
+  const s = await api('sessions?session_key=' + sk);
+  if (!s.length) throw new Error('Sesión no encontrada');
+  session = s[0];
+  const d = await api('drivers?session_key=' + session.session_key);
+  drivers = {}; d.forEach(x => drivers[x.driver_number] = x);
+  renderHeader();
+}
+
+function isLive() {
+  if (!session) return false;
+  const now = Date.now();
+  return now >= new Date(session.date_start) - 0 && now <= new Date(session.date_end) - 0;
+}
+function renderHeader() {
+  const live = isLive();
+  const b = $('live'); b.textContent = live ? '● EN DIRECTO' : 'Finalizada / sin directo'; b.className = 'badge' + (live ? ' live' : '');
+  $('info').innerHTML = `<span><b>${esc(session.country_name)}</b> · ${esc(session.circuit_short_name)}</span>
+    <span>${esc(session.session_name)} (${esc(session.session_type)})</span>
+    <span>${new Date(session.date_start).toLocaleString('es-ES')}</span><span id="wx"></span>`;
+}
+
+async function refresh() {
+  if (busy || !session) return;
+  busy = true; $('err').style.display = 'none';
+  const sk = session.session_key;
+  try {
+    $('status').textContent = 'Actualizando…';
+    const laps = await api('laps?session_key=' + sk);
+    const pos = await api('position?session_key=' + sk);
+    const ints = await api('intervals?session_key=' + sk);
+    const stints = await api('stints?session_key=' + sk);
+    const pits = await api('pit?session_key=' + sk);
+    const wx = await api('weather?session_key=' + sk);
+    const rc = await api('race_control?session_key=' + sk);
+    let car = [];
+    if ($('cardata').checked) {
+      const end = isLive() ? Date.now() : new Date(session.date_end) - 0;
+      const from = new Date(end - 12000).toISOString().slice(0, 19);
+      car = await api(`car_data?session_key=${sk}&date>=${from}`);
+    }
+    build(laps, pos, ints, stints, pits, car);
+    renderHeader();
+    if (wx.length) { const w = wx[wx.length - 1];
+      $('wx').textContent = `Aire ${w.air_temperature}°C · Pista ${w.track_temperature}°C · Humedad ${w.humidity}% · Viento ${w.wind_speed} m/s · ${w.rainfall ? 'LLUVIA' : 'seco'}`; }
+    const last = rc[rc.length - 1];
+    $('rc').style.display = last ? 'block' : 'none';
+    if (last) $('rc').textContent = `Dirección de carrera: ${last.message}`;
+    $('status').textContent = 'Última actualización: ' + new Date().toLocaleTimeString('es-ES') + (isLive() ? '' : ' · sesión terminada, no se refresca sola');
+  } catch (e) {
+    $('err').textContent = 'Error: ' + e.message; $('err').style.display = 'block'; $('status').textContent = '';
+  }
+  busy = false;
+}
+
+function build(laps, pos, ints, stints, pits, car) {
+  const lapsBy = groupBy(laps), stBy = groupBy(stints), pitBy = groupBy(pits);
+  const posL = latestBy(pos, 'date'), intL = latestBy(ints, 'date'), carL = latestBy(car, 'date');
+  const topBy = {}; car.forEach(c => topBy[c.driver_number] = Math.max(topBy[c.driver_number] || 0, c.speed));
+  overall = {};
+  const fields = ['lap_duration', 'duration_sector_1', 'duration_sector_2', 'duration_sector_3'];
+  rows = Object.values(drivers).map(d => {
+    const L = (lapsBy[d.driver_number] || []).sort((a, b) => a.lap_number - b.lap_number);
+    const done = L.filter(l => l.lap_duration != null);
+    const best = {};
+    for (const f of fields) {
+      const vals = L.map(l => l[f]).filter(v => v != null && v > 0);
+      best[f] = vals.length ? Math.min(...vals) : null;
+      if (best[f] != null && (overall[f] == null || best[f] < overall[f])) overall[f] = best[f];
+    }
+    const lapNo = L.length ? L[L.length - 1].lap_number : null;
+    const st = (stBy[d.driver_number] || []).sort((a, b) => a.stint_number - b.stint_number);
+    const tyre = st[st.length - 1];
+    const pl = (pitBy[d.driver_number] || []).sort((a, b) => a.lap_number - b.lap_number);
+    const topLap = Math.max(0, ...L.flatMap(l => [l.i1_speed, l.i2_speed, l.st_speed]).filter(Boolean));
+    return {
+      num: d.driver_number, acronym: d.name_acronym, name: d.full_name, team: d.team_name, color: d.team_colour || '888888',
+      pos: posL[d.driver_number]?.position, gap: intL[d.driver_number]?.gap_to_leader, interval: intL[d.driver_number]?.interval,
+      lapNo, last: done[done.length - 1], best, done: done.length,
+      tyre, tyreAge: tyre ? (tyre.tyre_age_at_start || 0) + Math.max(0, (lapNo || tyre.lap_start) - tyre.lap_start) : null,
+      pits: pl.length || Math.max(0, st.length - 1), pitLast: pl.length ? pl[pl.length - 1].pit_duration ?? pl[pl.length - 1].lane_duration : null,
+      topSpeed: Math.max(topLap, topBy[d.driver_number] || 0),
+      car: carL[d.driver_number],
+    };
+  });
+  render();
+}
+
+function render() {
+  const showCar = $('cardata').checked;
+  const cols = COLS.filter(c => !c.car || showCar);
+  $('tbl').tHead.innerHTML = '<tr>' + cols.map(c => `<th class="${c.cls || ''}" data-k="${c.k}">${c.t}${sortKey === c.k ? (sortDir > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('') + '</tr>';
+  const col = COLS.find(c => c.k === sortKey) || COLS[0];
+  const sorted = [...rows].sort((a, b) => {
+    const x = col.v(a), y = col.v(b);
+    return (x < y ? -1 : x > y ? 1 : 0) * sortDir;
+  });
+  $('tbl').tBodies[0].innerHTML = sorted.map(r => '<tr>' + cols.map(c => `<td class="${c.cls || ''}">${c.h(r)}</td>`).join('') + '</tr>').join('');
+}
+
+// ---- Selectores y arranque ----
+function schedule() {
+  clearInterval(timer);
+  timer = setInterval(() => { if (isLive()) refresh(); }, +$('every').value * 1000);
+}
+async function fillYear() {
+  const y = $('year'); const now = new Date().getFullYear();
+  for (let i = now; i >= 2023; i--) y.add(new Option(i, i));
+}
+async function fillSessions(year, selectKey) {
+  const list = await api('sessions?year=' + year);
+  const sel = $('session'); sel.innerHTML = '';
+  list.sort((a, b) => new Date(b.date_start) - new Date(a.date_start));
+  list.forEach(s => sel.add(new Option(`${s.country_name} – ${s.session_name} (${s.date_start.slice(0, 10)})`, s.session_key)));
+  if (selectKey) sel.value = selectKey;
+}
+async function start(sk) {
+  await loadSession(sk);
+  $('year').value = new Date(session.date_start).getFullYear();
+  await fillSessions($('year').value, session.session_key);
+  await refresh(); schedule();
+}
+$('latest').onclick = () => start('latest').catch(showErr);
+$('year').onchange = async () => { await fillSessions($('year').value); $('session').dispatchEvent(new Event('change')); };
+$('session').onchange = async () => { if (!$('session').value) return; await loadSession($('session').value); await refresh(); schedule(); };
+$('refresh').onclick = refresh;
+$('every').onchange = schedule;
+$('cardata').onchange = () => { refresh(); };
+$('tbl').tHead.addEventListener('click', e => {
+  const k = e.target.dataset.k; if (!k) return;
+  sortDir = sortKey === k ? -sortDir : 1; sortKey = k; render();
+});
+function showErr(e) { $('err').textContent = 'Error: ' + e.message; $('err').style.display = 'block'; }
+fillYear().then(() => start('latest')).catch(showErr);
+</script>
+</body>
+</html>
