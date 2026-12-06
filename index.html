@@ -149,10 +149,33 @@ function cell(val, fmt, r, field, isBest) {
 const latestBy = (arr, key) => { const m = {}; for (const x of arr) { const d = x.driver_number; if (!m[d] || x[key] > m[d][key]) m[d] = x; } return m; };
 const groupBy = (arr) => { const m = {}; for (const x of arr) (m[x.driver_number] ||= []).push(x); return m; };
 
-async function loadSession(sk) {
-  const s = await api('sessions?session_key=' + sk);
-  if (!s.length) throw new Error('Sesión no encontrada');
-  session = s[0];
+let auto = true;   // true = elegir sola el directo, o la última sesión terminada
+async function pickDefault() {
+  const now = Date.now(), y0 = new Date().getFullYear();
+  for (const y of [y0, y0 - 1]) {
+    const list = (await api('sessions?year=' + y)).filter(s => new Date(s.date_start) <= now);
+    const live = list.find(s => now <= new Date(s.date_end));
+    if (live) return live;
+    list.sort((a, b) => new Date(b.date_end) - new Date(a.date_end));
+    for (const s of list.slice(0, 4)) {            // la más reciente que tenga datos
+      const l = await api(`laps?session_key=${s.session_key}&lap_number=1`);
+      if (l.length) return s;
+    }
+  }
+  throw new Error('No se encontró ninguna sesión con datos');
+}
+async function findLive() {
+  const now = Date.now();
+  const list = await api('sessions?year=' + new Date().getFullYear());
+  return list.find(s => new Date(s.date_start) <= now && now <= new Date(s.date_end));
+}
+async function loadSession(sk, obj) {
+  if (obj) session = obj;
+  else {
+    const s = await api('sessions?session_key=' + sk);
+    if (!s.length) throw new Error('Sesión no encontrada');
+    session = s[0];
+  }
   const d = await api('drivers?session_key=' + session.session_key);
   drivers = {}; d.forEach(x => drivers[x.driver_number] = x);
   renderHeader();
@@ -165,7 +188,7 @@ function isLive() {
 }
 function renderHeader() {
   const live = isLive();
-  const b = $('live'); b.textContent = live ? '● EN DIRECTO' : 'Finalizada / sin directo'; b.className = 'badge' + (live ? ' live' : '');
+  const b = $('live'); b.textContent = live ? '● EN DIRECTO' : (auto ? 'Sin directo · resultados de la última sesión' : 'Sesión finalizada'); b.className = 'badge' + (live ? ' live' : '');
   $('info').innerHTML = `<span><b>${esc(session.country_name)}</b> · ${esc(session.circuit_short_name)}</span>
     <span>${esc(session.session_name)} (${esc(session.session_type)})</span>
     <span>${new Date(session.date_start).toLocaleString('es-ES')}</span><span id="wx"></span>`;
@@ -265,15 +288,25 @@ async function fillSessions(year, selectKey) {
   list.forEach(s => sel.add(new Option(`${s.country_name} – ${s.session_name} (${s.date_start.slice(0, 10)})`, s.session_key)));
   if (selectKey) sel.value = selectKey;
 }
-async function start(sk) {
-  await loadSession(sk);
+async function startAuto() {
+  auto = true;
+  const s = await pickDefault();
+  await start(s.session_key, s);
+}
+// Si no hay directo, cada minuto comprueba si ha empezado una sesión y salta a ella
+setInterval(async () => {
+  if (!auto || !session || isLive()) return;
+  try { const s = await findLive(); if (s && s.session_key !== session.session_key) await start(s.session_key, s); } catch (e) {}
+}, 60000);
+async function start(sk, obj) {
+  await loadSession(sk, obj);
   $('year').value = new Date(session.date_start).getFullYear();
   await fillSessions($('year').value, session.session_key);
   await refresh(); schedule();
 }
-$('latest').onclick = () => start('latest').catch(showErr);
+$('latest').onclick = () => startAuto().catch(showErr);
 $('year').onchange = async () => { await fillSessions($('year').value); $('session').dispatchEvent(new Event('change')); };
-$('session').onchange = async () => { if (!$('session').value) return; await loadSession($('session').value); await refresh(); schedule(); };
+$('session').onchange = async () => { if (!$('session').value) return; auto = false; await loadSession($('session').value); await refresh(); schedule(); };
 $('refresh').onclick = refresh;
 $('every').onchange = schedule;
 $('cardata').onchange = () => { refresh(); };
@@ -282,7 +315,7 @@ $('tbl').tHead.addEventListener('click', e => {
   sortDir = sortKey === k ? -sortDir : 1; sortKey = k; render();
 });
 function showErr(e) { $('err').textContent = 'Error: ' + e.message; $('err').style.display = 'block'; }
-fillYear().then(() => start('latest')).catch(showErr);
+fillYear().then(() => startAuto()).catch(showErr);
 </script>
 </body>
 </html>
